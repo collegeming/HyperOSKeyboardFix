@@ -29,6 +29,10 @@ object ExactMiuiPolicyDiagnosticHook {
         "com.android.server.input.KeyboardCombinationManagerStubImpl"
     private const val KEYBOARD_COMBINATION_RULE_CLASS =
         "com.android.server.policy.KeyboardCombinationRule"
+    private const val PHONE_WINDOW_MANAGER_CLASS =
+        "com.android.server.policy.PhoneWindowManager"
+    private const val KEY_GESTURE_EVENT_CLASS =
+        "android.hardware.input.KeyGestureEvent"
     private const val INTERCEPT_TYPE_PASS_TO_APP = 1
 
     fun install(classLoader: ClassLoader) {
@@ -85,6 +89,82 @@ object ExactMiuiPolicyDiagnosticHook {
         installKeyCombinationManager(classLoader)
         installMiuiKeyInterceptHooks(classLoader)
         installShortcutBypassHooks(classLoader)
+        installKeyGestureBypass(classLoader)
+    }
+
+    /**
+     * HyperOS 4.1 dispatches resolved keyboard gestures (Win+E, Win+I, Win+N,
+     * ...) through PhoneWindowManager.handleKeyGestureEvent and launches
+     * Android apps from there. Current MIUI policy hooks run too early to stop
+     * that launch, so keep the whole gesture with a whitelisted foreground app.
+     */
+    private fun installKeyGestureBypass(classLoader: ClassLoader): Int {
+        val pwmClass = try {
+            XposedHelpers.findClassIfExists(PHONE_WINDOW_MANAGER_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(PHONE_WINDOW_MANAGER_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (pwmClass == null) {
+            HookLog.i(
+                "KEY_GESTURE_BYPASS_HOOK_SKIPPED class=$PHONE_WINDOW_MANAGER_CLASS " +
+                    "reason=not_found",
+            )
+            return 0
+        }
+        val gestureClass = try {
+            XposedHelpers.findClassIfExists(KEY_GESTURE_EVENT_CLASS, classLoader)
+                ?: Class.forName(KEY_GESTURE_EVENT_CLASS)
+        } catch (error: Throwable) {
+            HookLog.i(
+                "KEY_GESTURE_BYPASS_HOOK_SKIPPED class=$KEY_GESTURE_EVENT_CLASS " +
+                    "reason=${error.javaClass.simpleName}",
+            )
+            return 0
+        }
+        return try {
+            val method = pwmClass.getDeclaredMethod(
+                "handleKeyGestureEvent",
+                gestureClass,
+                IBinder::class.java,
+            )
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val gesture = param.args.getOrNull(0) ?: return
+                            val foreground = shortcutBypassForeground(null) ?: return
+                            val keycodes = try {
+                                XposedHelpers.callMethod(gesture, "getKeycodes") as? IntArray
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            param.result = null
+                            HookLog.i(
+                                "KEY_GESTURE_BYPASS_BLOCKED class=$PHONE_WINDOW_MANAGER_CLASS " +
+                                    "method=handleKeyGestureEvent " +
+                                    "keycodes=${keycodes?.joinToString(",") ?: "unknown"} " +
+                                    "foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(PHONE_WINDOW_MANAGER_CLASS, "handleKeyGestureEvent", error)
+                        }
+                    }
+                },
+            )
+            HookLog.i(
+                "KEY_GESTURE_BYPASS_HOOK_INSTALLED class=$PHONE_WINDOW_MANAGER_CLASS " +
+                    "method=handleKeyGestureEvent",
+            )
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "KEY_GESTURE_BYPASS_HOOK_SKIPPED class=$PHONE_WINDOW_MANAGER_CLASS " +
+                    "method=handleKeyGestureEvent reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
     }
 
     /**
