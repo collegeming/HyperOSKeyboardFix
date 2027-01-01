@@ -33,6 +33,8 @@ object ExactMiuiPolicyDiagnosticHook {
         "com.android.server.policy.PhoneWindowManager"
     private const val KEY_GESTURE_EVENT_CLASS =
         "android.hardware.input.KeyGestureEvent"
+    private const val STATUS_BAR_MANAGER_SERVICE_CLASS =
+        "com.android.server.statusbar.StatusBarManagerService"
     private const val INTERCEPT_TYPE_PASS_TO_APP = 1
 
     fun install(classLoader: ClassLoader) {
@@ -90,6 +92,90 @@ object ExactMiuiPolicyDiagnosticHook {
         installMiuiKeyInterceptHooks(classLoader)
         installShortcutBypassHooks(classLoader)
         installKeyGestureBypass(classLoader)
+        installNotificationPanelBypass(classLoader)
+    }
+
+    /**
+     * Win+N still reaches Android's notification panel even after the key
+     * combination and PhoneWindowManager gesture paths are blocked. Stop the
+     * final system-side panel expansion for a whitelisted foreground app.
+     */
+    private fun installNotificationPanelBypass(classLoader: ClassLoader) {
+        var installed = 0
+        val pwmClass = try {
+            XposedHelpers.findClassIfExists(PHONE_WINDOW_MANAGER_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(PHONE_WINDOW_MANAGER_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (pwmClass != null) {
+            installed += installVoidNotificationBypass(
+                pwmClass,
+                "toggleNotificationPanel",
+                emptyArray(),
+            )
+        }
+        val statusBarClass = try {
+            XposedHelpers.findClassIfExists(STATUS_BAR_MANAGER_SERVICE_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(STATUS_BAR_MANAGER_SERVICE_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (statusBarClass != null) {
+            installed += installVoidNotificationBypass(
+                statusBarClass,
+                "expandNotificationsPanel",
+                emptyArray(),
+            )
+            installed += installVoidNotificationBypass(
+                statusBarClass,
+                "togglePanel",
+                emptyArray(),
+            )
+        } else {
+            HookLog.i(
+                "NOTIFICATION_BYPASS_HOOK_SKIPPED class=$STATUS_BAR_MANAGER_SERVICE_CLASS " +
+                    "reason=not_found",
+            )
+        }
+        HookLog.i("NOTIFICATION_BYPASS_HOOKS installed=$installed")
+    }
+
+    private fun installVoidNotificationBypass(
+        clazz: Class<*>,
+        methodName: String,
+        parameterTypes: Array<Class<*>>,
+    ): Int {
+        return try {
+            val method = clazz.getDeclaredMethod(methodName, *parameterTypes)
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val foreground = shortcutBypassForeground(null) ?: return
+                            param.result = null
+                            HookLog.i(
+                                "NOTIFICATION_BYPASS_BLOCKED class=${method.declaringClass.name} " +
+                                    "method=$methodName foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(method.declaringClass.name, methodName, error)
+                        }
+                    }
+                },
+            )
+            HookLog.i(
+                "NOTIFICATION_BYPASS_HOOK_INSTALLED class=${clazz.name} method=$methodName",
+            )
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "NOTIFICATION_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                    "method=$methodName reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
     }
 
     /**
