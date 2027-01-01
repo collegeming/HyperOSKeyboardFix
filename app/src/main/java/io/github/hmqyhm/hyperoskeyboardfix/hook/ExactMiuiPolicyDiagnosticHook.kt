@@ -35,6 +35,7 @@ object ExactMiuiPolicyDiagnosticHook {
         "android.hardware.input.KeyGestureEvent"
     private const val STATUS_BAR_MANAGER_SERVICE_CLASS =
         "com.android.server.statusbar.StatusBarManagerService"
+    private const val MIUI_SKIP_FOCUSED_APP_METHOD = "shouldSkipForFocusedApp"
     private const val INTERCEPT_TYPE_PASS_TO_APP = 1
 
     fun install(classLoader: ClassLoader) {
@@ -90,9 +91,75 @@ object ExactMiuiPolicyDiagnosticHook {
         )
         installKeyCombinationManager(classLoader)
         installMiuiKeyInterceptHooks(classLoader)
+        installMiuiSkipFocusedAppHook(classLoader)
         installShortcutBypassHooks(classLoader)
         installKeyGestureBypass(classLoader)
         installNotificationPanelBypass(classLoader)
+    }
+
+    /**
+     * HyperOS asks MiuiKeyInterceptExtend.shouldSkipForFocusedApp(KeyEvent) at
+     * the start of KeyGestureController's queueing, dispatching and unhandled
+     * shortcut paths. Returning true here stops the system from consuming a
+     * hardware shortcut before it can reach the focused app. This is the same
+     * gate HyperOS uses for its built-in special windows (for example
+     * com.netease.uuremote), applied to the module's own whitelist.
+     */
+    private fun installMiuiSkipFocusedAppHook(classLoader: ClassLoader): Int {
+        val clazz = try {
+            XposedHelpers.findClassIfExists(MIUI_KEY_INTERCEPT_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(MIUI_KEY_INTERCEPT_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (clazz == null) {
+            HookLog.i(
+                "MIUI_SKIP_FOCUSED_APP_HOOK_SKIPPED class=$MIUI_KEY_INTERCEPT_CLASS " +
+                    "reason=not_found",
+            )
+            return 0
+        }
+        return try {
+            val method = clazz.getDeclaredMethod(MIUI_SKIP_FOCUSED_APP_METHOD, KeyEvent::class.java)
+            if (method.returnType != java.lang.Boolean.TYPE) {
+                HookLog.i(
+                    "MIUI_SKIP_FOCUSED_APP_HOOK_SKIPPED class=${clazz.name} " +
+                        "method=$MIUI_SKIP_FOCUSED_APP_METHOD reason=return_type_mismatch",
+                )
+                return 0
+            }
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val event = param.args.filterIsInstance<KeyEvent>().firstOrNull() ?: return
+                            val foreground = shortcutBypassForeground(event) ?: return
+                            param.result = true
+                            HookLog.i(
+                                "MIUI_SKIP_FOCUSED_APP_ALLOWED method=$MIUI_SKIP_FOCUSED_APP_METHOD " +
+                                    "action=${event.action} " +
+                                    "keyName=${KeyEvent.keyCodeToString(event.keyCode)} " +
+                                    "foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(clazz.name, MIUI_SKIP_FOCUSED_APP_METHOD, error)
+                        }
+                    }
+                },
+            )
+            HookLog.i(
+                "MIUI_SKIP_FOCUSED_APP_HOOK_INSTALLED class=${clazz.name} " +
+                    "method=$MIUI_SKIP_FOCUSED_APP_METHOD",
+            )
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "MIUI_SKIP_FOCUSED_APP_HOOK_SKIPPED class=${clazz.name} " +
+                    "method=$MIUI_SKIP_FOCUSED_APP_METHOD reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
     }
 
     /**
