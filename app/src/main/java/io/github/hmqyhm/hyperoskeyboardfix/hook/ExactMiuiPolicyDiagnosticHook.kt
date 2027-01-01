@@ -25,6 +25,10 @@ object ExactMiuiPolicyDiagnosticHook {
         "getKeyInterceptTypeBeforeQueueing",
         "getKeyInterceptTypeBeforeDispatching",
     )
+    private const val KEYBOARD_COMBINATION_STUB_CLASS =
+        "com.android.server.input.KeyboardCombinationManagerStubImpl"
+    private const val KEYBOARD_COMBINATION_RULE_CLASS =
+        "com.android.server.policy.KeyboardCombinationRule"
     private const val INTERCEPT_TYPE_PASS_TO_APP = 1
 
     fun install(classLoader: ClassLoader) {
@@ -80,6 +84,220 @@ object ExactMiuiPolicyDiagnosticHook {
         )
         installKeyCombinationManager(classLoader)
         installMiuiKeyInterceptHooks(classLoader)
+        installShortcutBypassHooks(classLoader)
+    }
+
+    /**
+     * HyperOS 4.1 routes configured two-key shortcuts through
+     * KeyboardCombinationManagerStubImpl and KeyboardCombinationRule.
+     * Keep these paths from launching Android apps while a whitelisted app
+     * owns the keyboard. This is intentionally independent of the selected
+     * input mode, so both direct and compatibility mode get the bypass.
+     */
+    private fun installShortcutBypassHooks(classLoader: ClassLoader) {
+        var installed = 0
+        for (className in KEY_COMBINATION_MANAGER_CLASSES) {
+            val clazz = try {
+                XposedHelpers.findClassIfExists(className, classLoader)
+            } catch (error: Throwable) {
+                logHookException(className, "<class_lookup>", error)
+                null
+            } ?: continue
+            installed += installBooleanEventBypass(
+                clazz,
+                "interceptKeyLocked",
+                arrayOf<Class<*>>(KeyEvent::class.java, java.lang.Boolean.TYPE),
+            )
+            installed += installBooleanEventBypass(
+                clazz,
+                "shouldConsumedKey",
+                arrayOf<Class<*>>(KeyEvent::class.java),
+            )
+        }
+
+        val stubClass = try {
+            XposedHelpers.findClassIfExists(KEYBOARD_COMBINATION_STUB_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(KEYBOARD_COMBINATION_STUB_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (stubClass != null) {
+            installed += installBooleanEventBypass(
+                stubClass,
+                "interceptKey",
+                arrayOf<Class<*>>(KeyEvent::class.java),
+            )
+            installed += installKeyboardCombinationExecutorBypass(stubClass)
+        } else {
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_SKIPPED class=$KEYBOARD_COMBINATION_STUB_CLASS " +
+                    "reason=not_found",
+            )
+        }
+
+        val ruleClass = try {
+            XposedHelpers.findClassIfExists(KEYBOARD_COMBINATION_RULE_CLASS, classLoader)
+        } catch (error: Throwable) {
+            logHookException(KEYBOARD_COMBINATION_RULE_CLASS, "<class_lookup>", error)
+            null
+        }
+        if (ruleClass != null) {
+            installed += installKeyboardCombinationRuleBypass(ruleClass)
+        } else {
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_SKIPPED class=$KEYBOARD_COMBINATION_RULE_CLASS " +
+                    "reason=not_found",
+            )
+        }
+        HookLog.i("SHORTCUT_BYPASS_HOOKS installed=$installed")
+    }
+
+    private fun installBooleanEventBypass(
+        clazz: Class<*>,
+        methodName: String,
+        parameterTypes: Array<Class<*>>,
+    ): Int {
+        return try {
+            val method = clazz.getDeclaredMethod(methodName, *parameterTypes)
+            if (method.returnType != java.lang.Boolean.TYPE) {
+                HookLog.i(
+                    "SHORTCUT_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                        "method=$methodName reason=return_type_mismatch",
+                )
+                return 0
+            }
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val event = param.args.filterIsInstance<KeyEvent>().firstOrNull() ?: return
+                            val foreground = shortcutBypassForeground(event) ?: return
+                            param.result = false
+                            HookLog.i(
+                                "SHORTCUT_BYPASS_BLOCKED class=${method.declaringClass.name} " +
+                                    "method=$methodName " +
+                                    "action=${event.action} " +
+                                    "keyName=${KeyEvent.keyCodeToString(event.keyCode)} " +
+                                    "foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(method.declaringClass.name, methodName, error)
+                        }
+                    }
+                },
+            )
+            HookLog.i("SHORTCUT_BYPASS_HOOK_INSTALLED class=${clazz.name} method=$methodName")
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                    "method=$methodName reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
+    }
+
+    private fun installKeyboardCombinationExecutorBypass(clazz: Class<*>): Int {
+        return try {
+            val method = clazz.getDeclaredMethod(
+                "interceptKeyboardCombination",
+                Integer.TYPE,
+                Integer.TYPE,
+                java.lang.Boolean.TYPE,
+            )
+            if (method.returnType != java.lang.Boolean.TYPE) {
+                HookLog.i(
+                    "SHORTCUT_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                        "method=interceptKeyboardCombination reason=return_type_mismatch",
+                )
+                return 0
+            }
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val foreground = shortcutBypassForeground(null) ?: return
+                            param.result = false
+                            HookLog.i(
+                                "SHORTCUT_BYPASS_BLOCKED class=${clazz.name} " +
+                                    "method=interceptKeyboardCombination " +
+                                    "keyCode=${param.args.getOrNull(0)} " +
+                                    "metaState=${param.args.getOrNull(1)} " +
+                                    "down=${param.args.getOrNull(2)} " +
+                                    "foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(clazz.name, "interceptKeyboardCombination", error)
+                        }
+                    }
+                },
+            )
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_INSTALLED class=${clazz.name} " +
+                    "method=interceptKeyboardCombination",
+            )
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                    "method=interceptKeyboardCombination reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
+    }
+
+    private fun installKeyboardCombinationRuleBypass(clazz: Class<*>): Int {
+        return try {
+            val method = clazz.getDeclaredMethod("triggerFunction")
+            XposedBridge.hookMethod(
+                method,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val foreground = shortcutBypassForeground(null) ?: return
+                            param.result = null
+                            HookLog.i(
+                                "SHORTCUT_RULE_BLOCKED class=${clazz.name} " +
+                                    "method=triggerFunction foreground=$foreground",
+                            )
+                        } catch (error: Throwable) {
+                            logHookException(clazz.name, "triggerFunction", error)
+                        }
+                    }
+                },
+            )
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_INSTALLED class=${clazz.name} method=triggerFunction",
+            )
+            1
+        } catch (error: Throwable) {
+            HookLog.i(
+                "SHORTCUT_BYPASS_HOOK_SKIPPED class=${clazz.name} " +
+                    "method=triggerFunction reason=${error.javaClass.simpleName}",
+            )
+            0
+        }
+    }
+
+    /**
+     * Whether a hardware shortcut must stay with a whitelisted foreground app.
+     * Called from hooks that do not have a KeyEvent as well, in which case the
+     * caller is already a keyboard-combination executor and only foreground
+     * ownership has to be checked.
+     */
+    private fun shortcutBypassForeground(event: KeyEvent?): String? {
+        if (event != null) {
+            if (isModuleInjectedEvent(event)) return null
+            if (!isPhysicalKeyboardEvent(event)) return null
+            if (!isShortcutCandidate(event)) return null
+        }
+        val snapshot = ConfigProviderClient.snapshot()
+        if (!snapshot.masterEnabled || !snapshot.allShortcutsEnabled) return null
+        val foreground = lookupForegroundPackage() ?: return null
+        if (foreground !in snapshot.whitelist) return null
+        return foreground
     }
 
     private fun installKeyCombinationManager(classLoader: ClassLoader) {
